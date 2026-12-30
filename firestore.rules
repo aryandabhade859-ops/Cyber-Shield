@@ -1,0 +1,81 @@
+rules_version = '2';
+
+// CyberShield Firestore Security Rules
+// Enforces strict authentication, organization-scoped data isolation,
+// input validation, and role-based access control (RBAC) for admins.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(orgId) {
+      return isSignedIn() && request.auth.uid == orgId;
+    }
+
+    // Admin role is read strictly from a trusted user doc or custom claim
+    function isAdmin() {
+      return isSignedIn() && (
+        request.auth.token.role == 'admin' ||
+        get(/databases/$(database)/documents/organizations/$(request.auth.uid)).data.role == 'admin'
+      );
+    }
+
+    // Organizations collection
+    // Users can create & read/update only their own organization profile.
+    // Users CANNOT self-promote their role to 'admin' or modify passwords.
+    match /organizations/{orgId} {
+      allow read: if isOwner(orgId) || isAdmin();
+
+      allow create: if isOwner(orgId)
+        && request.resource.data.keys().hasAll(['name', 'type', 'email', 'contactPerson', 'employees', 'role'])
+        && request.resource.data.role == 'org'
+        && request.resource.data.name is string
+        && request.resource.data.name.size() >= 2
+        && request.resource.data.type in ['NGO', 'Small Business']
+        && request.resource.data.employees is number
+        && request.resource.data.employees >= 1
+        && !('password' in request.resource.data)
+        && !('rawPassword' in request.resource.data);
+
+      allow update: if isOwner(orgId)
+        && request.resource.data.role == resource.data.role
+        && request.resource.data.email == resource.data.email
+        && !('password' in request.resource.data)
+        && !('rawPassword' in request.resource.data);
+
+      allow delete: if isAdmin();
+    }
+
+    // Assessments collection
+    // Strictly scoped to the owning organization, plus read access for admins.
+    match /assessments/{assessmentId} {
+      allow read: if isSignedIn() && (
+        resource.data.orgId == request.auth.uid || isAdmin()
+      );
+
+      allow create: if isSignedIn()
+        && request.resource.data.orgId == request.auth.uid
+        && request.resource.data.overallScore is number
+        && request.resource.data.overallScore >= 0
+        && request.resource.data.overallScore <= 100
+        && !('password' in request.resource.data)
+        && !('passwords' in request.resource.data);
+
+      allow update: if isSignedIn()
+        && resource.data.orgId == request.auth.uid
+        && request.resource.data.orgId == resource.data.orgId;
+
+      allow delete: if isSignedIn() && (
+        resource.data.orgId == request.auth.uid || isAdmin()
+      );
+    }
+
+    // Deny everything else by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
